@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import copy
 import glob
 import hashlib
@@ -6,8 +7,10 @@ import logging
 import os
 import pprint
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 from collections import Counter, OrderedDict, namedtuple
@@ -2788,35 +2791,107 @@ def get_cache_dir():
         return Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
 
 
+# Versions of conda-forge-pinning that are no longer current are kept for this
+# long after being replaced, so that rerenders which started before the switch
+# can still read them.
+_RETIRED_PINNING_LIFETIME = 24 * 60 * 60
+
+
+def _write_text_atomic(path, text):
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+        raise
+
+
+def _fetch_cached_cfp(pinning_cache):
+    """Download the latest pinning into ``pinning_cache/<version>``.
+
+    The package is extracted into a private temporary directory which is then
+    renamed into place. Renaming a directory is atomic, so other processes
+    either see a complete extraction or none at all, and every version gets a
+    clean directory, so files from older versions (e.g. migrations that have
+    since been closed) never leak into newer ones.
+    """
+    tmpdir = tempfile.mkdtemp(dir=pinning_cache, prefix=".tmp-")
+    try:
+        _, version = get_cfp_file_path(tmpdir)
+        if not re.fullmatch(r"[0-9A-Za-z_+-][0-9A-Za-z._+-]*", version):
+            raise RuntimeError(f"Unexpected conda-forge-pinning version {version!r}")
+        for archive in Path(tmpdir).glob("conda-forge-pinning-*"):
+            archive.unlink()
+        dest = pinning_cache / version
+        try:
+            os.rename(tmpdir, dest)
+        except OSError:
+            # Another process extracted the same version first
+            if not (dest / "conda_build_config.yaml").exists():
+                raise
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    return version
+
+
+def _prune_cached_cfp(pinning_cache, keep):
+    now = time.time()
+    for entry in pinning_cache.iterdir():
+        if entry.name == keep or not entry.is_dir():
+            continue
+        try:
+            age = now - entry.stat().st_mtime
+        except FileNotFoundError:
+            continue
+        if age > _RETIRED_PINNING_LIFETIME:
+            shutil.rmtree(entry, ignore_errors=True)
+
+
 def get_cached_cfp_file_path(temporary_directory):
     if cache_dir := get_cache_dir():
-        smithy_cache = cache_dir / "conda-smithy"
-        smithy_cache.mkdir(parents=True, exist_ok=True)
-        pinning_version = None
-        # Do we already have the pinning cached?
-        if (smithy_cache / "conda-forge-pinng-version").exists():
-            pinning_version = (smithy_cache / "conda-forge-pinng-version").read_text()
+        pinning_cache = cache_dir / "conda-smithy" / "conda-forge-pinning"
+        pinning_cache.mkdir(parents=True, exist_ok=True)
+        version_file = pinning_cache / "version"
+        ts_file = pinning_cache / "last-checked"
 
-        # Check whether we have recently already updated the cache
-        current_ts = int(time.time())
-        if (smithy_cache / "conda-forge-pinng-version-ts").exists():
-            last_ts = int((smithy_cache / "conda-forge-pinng-version-ts").read_text())
-        else:
+        pinning_version = None
+        with contextlib.suppress(FileNotFoundError):
+            pinning_version = version_file.read_text().strip() or None
+
+        try:
+            last_ts = int(ts_file.read_text())
+        except (FileNotFoundError, ValueError):
             last_ts = 0
 
+        current_ts = int(time.time())
         if current_ts - last_ts > CONDA_FORGE_PINNING_LIFETIME:
-            current_pinning_version = get_most_recent_version(
-                "conda-forge-pinning"
-            ).version
-            (smithy_cache / "conda-forge-pinng-version-ts").write_text(str(current_ts))
-            if current_pinning_version != pinning_version:
-                get_cfp_file_path(smithy_cache)
-                (smithy_cache / "conda-forge-pinng-version").write_text(
-                    current_pinning_version
-                )
-                pinning_version = current_pinning_version
+            latest = get_most_recent_version("conda-forge-pinning").version
+            if latest != pinning_version or not (pinning_cache / latest).is_dir():
+                new_version = _fetch_cached_cfp(pinning_cache)
+                _write_text_atomic(version_file, new_version)
+                if pinning_version and pinning_version != new_version:
+                    # Start the retirement clock for the version being replaced
+                    with contextlib.suppress(FileNotFoundError):
+                        os.utime(pinning_cache / pinning_version)
+                pinning_version = new_version
+            _write_text_atomic(ts_file, str(current_ts))
+            _prune_cached_cfp(pinning_cache, keep=pinning_version)
 
-        return str(smithy_cache / "conda_build_config.yaml"), pinning_version
+        cf_pinning_file = (
+            pinning_cache / str(pinning_version) / "conda_build_config.yaml"
+        )
+        if pinning_version is None or not cf_pinning_file.exists():
+            # Never fetched, or removed from under us
+            pinning_version = _fetch_cached_cfp(pinning_cache)
+            _write_text_atomic(version_file, pinning_version)
+            cf_pinning_file = (
+                pinning_cache / pinning_version / "conda_build_config.yaml"
+            )
+
+        return str(cf_pinning_file), pinning_version
     else:
         return get_cfp_file_path(temporary_directory)
 

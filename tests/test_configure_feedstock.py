@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import tomllib
 from pathlib import Path
 
@@ -3982,3 +3983,132 @@ def test_azure_variable_groups(py_recipe, jinja_env):
         assert len(variables) == len(expected[os_name])
         for v in expected[os_name]:
             assert v in variables
+
+
+@pytest.fixture
+def fake_pinning(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    state = {
+        "version": "1",
+        "migrations": {
+            "1": ["closed.yaml", "open.yaml"],
+            "2": ["open.yaml", "new.yaml"],
+        },
+        "fetches": 0,
+    }
+
+    def fake_most_recent_version(name, include_broken=False):
+        return configure_feedstock.NameVersionUrlRecord(name, state["version"], "")
+
+    def fake_cfp_file_path(dest):
+        state["fetches"] += 1
+        version = state["version"]
+        migrations = Path(dest, "share", "conda-forge", "migrations")
+        migrations.mkdir(parents=True)
+        for fn in state["migrations"][version]:
+            (migrations / fn).write_text(f"version: {version}\n")
+        Path(dest, "conda_build_config.yaml").write_text(version)
+        Path(dest, f"conda-forge-pinning-{version}.conda").write_text("")
+        return str(Path(dest, "conda_build_config.yaml")), version
+
+    monkeypatch.setattr(
+        configure_feedstock, "get_most_recent_version", fake_most_recent_version
+    )
+    monkeypatch.setattr(configure_feedstock, "get_cfp_file_path", fake_cfp_file_path)
+    state["cache"] = tmp_path / "conda-smithy" / "conda-forge-pinning"
+    return state
+
+
+def _expire_check(cache):
+    (cache / "last-checked").write_text("0")
+
+
+def test_cached_pinning_drops_closed_migrations(fake_pinning):
+    # https://github.com/conda-forge/conda-smithy/issues/1833
+    cache = fake_pinning["cache"]
+
+    cbc, version = configure_feedstock.get_cached_cfp_file_path(".")
+    assert version == "1"
+    migrations = Path(cbc).parent / "share" / "conda-forge" / "migrations"
+    assert sorted(os.listdir(migrations)) == ["closed.yaml", "open.yaml"]
+
+    # Within the lifetime, the cache is used as is
+    configure_feedstock.get_cached_cfp_file_path(".")
+    assert fake_pinning["fetches"] == 1
+
+    fake_pinning["version"] = "2"
+    _expire_check(cache)
+    cbc, version = configure_feedstock.get_cached_cfp_file_path(".")
+    assert version == "2"
+    assert Path(cbc).read_text() == "2"
+    migrations = Path(cbc).parent / "share" / "conda-forge" / "migrations"
+    assert sorted(os.listdir(migrations)) == ["new.yaml", "open.yaml"]
+    assert (migrations / "open.yaml").read_text() == "version: 2\n"
+    assert not list(cache.rglob("conda-forge-pinning-*"))
+    assert not list(cache.glob(".tmp-*"))
+
+
+def test_cached_pinning_keeps_retired_version_for_running_rerenders(fake_pinning):
+    cache = fake_pinning["cache"]
+    old_cbc, _ = configure_feedstock.get_cached_cfp_file_path(".")
+
+    fake_pinning["version"] = "2"
+    _expire_check(cache)
+    configure_feedstock.get_cached_cfp_file_path(".")
+    # A rerender that read version 1 before the switch can still finish
+    assert Path(old_cbc).exists()
+
+    # Once retired for long enough, it is removed on the next check
+    old = time.time() - configure_feedstock._RETIRED_PINNING_LIFETIME - 60
+    os.utime(cache / "1", (old, old))
+    _expire_check(cache)
+    configure_feedstock.get_cached_cfp_file_path(".")
+    assert not (cache / "1").exists()
+    assert (cache / "2" / "conda_build_config.yaml").exists()
+
+
+def test_cached_pinning_concurrent_fetch_of_same_version(fake_pinning, monkeypatch):
+    cache = fake_pinning["cache"]
+    real_fetch = configure_feedstock.get_cfp_file_path
+
+    def racing_fetch(dest):
+        # Another process finishes extracting the same version first
+        if not (cache / "1").exists():
+            other = cache / ".tmp-other"
+            other.mkdir()
+            real_fetch(str(other))
+            (other / "conda-forge-pinning-1.conda").unlink()
+            os.rename(other, cache / "1")
+        return real_fetch(dest)
+
+    monkeypatch.setattr(configure_feedstock, "get_cfp_file_path", racing_fetch)
+    cbc, version = configure_feedstock.get_cached_cfp_file_path(".")
+    assert version == "1"
+    assert Path(cbc) == cache / "1" / "conda_build_config.yaml"
+    assert Path(cbc).read_text() == "1"
+    assert not list(cache.glob(".tmp-*"))
+
+
+def test_cached_pinning_refetches_missing_directory(fake_pinning):
+    cache = fake_pinning["cache"]
+    configure_feedstock.get_cached_cfp_file_path(".")
+    shutil.rmtree(cache / "1")
+    cbc, version = configure_feedstock.get_cached_cfp_file_path(".")
+    assert version == "1"
+    assert Path(cbc).exists()
+    assert fake_pinning["fetches"] == 2
+
+
+def test_cached_pinning_rejects_unsafe_version(fake_pinning, monkeypatch):
+    def fetch(dest):
+        Path(dest, "conda_build_config.yaml").write_text("")
+        return str(Path(dest, "conda_build_config.yaml")), "../escape"
+
+    monkeypatch.setattr(configure_feedstock, "get_cfp_file_path", fetch)
+    with pytest.raises(RuntimeError, match="Unexpected conda-forge-pinning version"):
+        configure_feedstock.get_cached_cfp_file_path(".")
+    cache = fake_pinning["cache"]
+    assert not list(cache.glob(".tmp-*"))
+    assert not (cache.parent / "escape").exists()
