@@ -5660,6 +5660,106 @@ def test_lint_recipe_v1_rattler_build_sp_dir(recipe_name, text, expected_hint):
         assert has_hint == expected_hint, hints
 
 
+_CMAKE_META_YAML = """
+package:
+  name: mypackage
+  version: 1.0.0
+
+requirements:
+  build:
+    - {{ compiler('cxx') }}
+    - cmake
+"""
+
+
+@pytest.mark.parametrize(
+    "recipe_name,recipe_text,build_sh,expected_hint",
+    [
+        # configure step in build.sh without CMAKE_ARGS -> hint
+        (
+            "meta.yaml",
+            _CMAKE_META_YAML,
+            "mkdir build && cd build\ncmake -G Ninja ..\ncmake --build .\n",
+            True,
+        ),
+        # configure step passes CMAKE_ARGS -> no hint
+        (
+            "meta.yaml",
+            _CMAKE_META_YAML,
+            "cmake ${CMAKE_ARGS} -G Ninja -S . -B build\ncmake --build build\n",
+            False,
+        ),
+        # CMAKE_ARGS collected in an array first -> no hint
+        (
+            "meta.yaml",
+            _CMAKE_META_YAML,
+            'args=(${CMAKE_ARGS} -DFOO=ON)\ncmake "${args[@]}" ..\n',
+            False,
+        ),
+        # only build/install/command modes -> no hint
+        (
+            "meta.yaml",
+            _CMAKE_META_YAML,
+            "cmake --build build\ncmake --install build\ncmake -E echo hi\n",
+            False,
+        ),
+        # no CMake at all -> no hint
+        ("meta.yaml", _CMAKE_META_YAML, "make install\n", False),
+        # pinned cmake requirement is not a configure step -> no hint
+        (
+            "meta.yaml",
+            _CMAKE_META_YAML.replace("- cmake", "- cmake >=3.16"),
+            "make install\n",
+            False,
+        ),
+        # inline v1 script without CMAKE_ARGS -> hint
+        (
+            "recipe.yaml",
+            textwrap.dedent("""
+                package:
+                  name: mypackage
+                  version: 1.0.0
+
+                build:
+                  script:
+                    - cmake -S . -B build
+                    - cmake --build build --target install
+                """),
+            None,
+            True,
+        ),
+        # inline v1 script with CMAKE_ARGS -> no hint
+        (
+            "recipe.yaml",
+            textwrap.dedent("""
+                package:
+                  name: mypackage
+                  version: 1.0.0
+
+                build:
+                  script:
+                    - if: unix
+                      then: cmake $CMAKE_ARGS -S . -B build
+                    - cmake --build build --target install
+                """),
+            None,
+            False,
+        ),
+    ],
+    ids=(f"recipe-{i}" for i in count(1)),
+)
+def test_hint_cmake_args(recipe_name, recipe_text, build_sh, expected_hint):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        with open(os.path.join(tmpdir, recipe_name), "w") as f:
+            f.write(recipe_text)
+        if build_sh is not None:
+            with open(os.path.join(tmpdir, "build.sh"), "w") as f:
+                f.write(build_sh)
+        _, hints = linter.main(tmpdir, return_hints=True, conda_forge=True)
+        has_hint = any("never uses `$CMAKE_ARGS`" in h for h in hints)
+        assert has_hint == expected_hint, hints
+
+
 @pytest.mark.parametrize(
     "text,expected_hint",
     [

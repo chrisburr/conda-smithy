@@ -767,6 +767,43 @@ def _hint_rattler_build_sp_dir(
         yield msg.r.RattlerSpdir()
 
 
+# Matches a CMake configure step at the start of a script line, e.g.
+# `cmake -G Ninja ..` or `- cmake ${CMAKE_ARGS} -S . -B build`, but not the
+# build, install, script or command modes (`cmake --build`, `cmake -E ...`).
+# The first argument must look like an option, variable, path or quoted
+# string, so requirement entries such as `- cmake >=3.16` do not match.
+CMAKE_CONFIGURE_RE = re.compile(
+    r"(?m)^[ \t]*(?:-[ \t]+)?(?:then:[ \t]+|else:[ \t]+)?cmake"
+    r"(?![ \t]+(?:--build|--install|--version|--help|-E|-P)\b)"
+    r"[ \t]+[-$./\\\"']"
+)
+
+
+def _hint_cmake_args(
+    recipe_dir: str | None,
+    recipe_fname: str | None = None,
+) -> Generator[LinterMessage]:
+    """Hint when a recipe configures with CMake without passing `$CMAKE_ARGS`.
+
+    The compiler activation scripts put conda-forge's CMake defaults
+    (install prefix and directories, find-root paths, cross-compilation
+    settings, ...) in `CMAKE_ARGS`, which only take effect if the configure
+    step passes them on. The recipe file (inline scripts) and the `*.sh`
+    files next to it are searched.
+    """
+    texts = []
+    if recipe_fname and os.path.exists(recipe_fname):
+        with open(recipe_fname, encoding="utf-8") as fh:
+            texts.append(fh.read())
+    if recipe_dir:
+        for script in sorted(glob(os.path.join(recipe_dir, "*.sh"))):
+            with open(script, encoding="utf-8", errors="replace") as fh:
+                texts.append(fh.read())
+    text = "\n".join(texts)
+    if CMAKE_CONFIGURE_RE.search(text) and "CMAKE_ARGS" not in text:
+        yield msg.r.CmakeArgsNotUsed()
+
+
 def _check_pin_overridden(
     requirements_section: dict[str, list[str]],
     pins: set[str],

@@ -1659,3 +1659,36 @@ class MalformedSectionV1(LinterMessage, _RecipeYamlMessage):
 
 
 # endregion
+
+
+@dataclass(kw_only=True)
+class CmakeArgsNotUsed(LinterMessage, _AnyRecipeMessage):
+    """
+    conda-forge's compiler activation scripts set `CMAKE_ARGS` with the
+    defaults a CMake build needs inside a conda environment: the install
+    prefix and install directories, where to look for dependencies, and the
+    cross-compilation settings. A configure step that does not pass it on
+    falls back to CMake's own defaults. For example, for a prefix under
+    `/opt` (as on conda-forge CI) `GNUInstallDirs` places `SYSCONFDIR`,
+    `LOCALSTATEDIR` and `RUNSTATEDIR` outside the prefix.
+
+    Pass the variable to every configure step:
+
+    ```bash
+    cmake ${CMAKE_ARGS} -G Ninja -S . -B build
+    ```
+    """
+
+    kind = "hint"
+    identifier = "R-054"
+    added_in = "2026.12"
+    message = (
+        "This recipe runs `cmake` to configure a build but never uses "
+        "`$CMAKE_ARGS`. conda-forge's compiler activation sets the install "
+        "prefix, install directories, dependency search paths and "
+        "cross-compilation settings in it; without them CMake falls back to "
+        "its own defaults, e.g. it puts `CMAKE_INSTALL_SYSCONFDIR` outside "
+        "the prefix when building under `/opt`. Pass it to the configure "
+        "step: `cmake $CMAKE_ARGS ...`."
+    )
+    skippable = True
